@@ -1,0 +1,662 @@
+/*
+ * Cetetherm CMO Impersonation Firmware
+ *
+ * Replaces the CMO40 cloud module on the Cetetherm Mini Retro P internal bus.
+ * Acts as Modbus slave 246 (0xF6), simulates boot sequence, and delivers
+ * setpoint changes via the notification/mailbox mechanism.
+ *
+ * Also passively sniffs sensor data from the controller (addr 226) and
+ * publishes it via MQTT.
+ *
+ * Hardware: ESP32-WROOM + TTL485-v2.0 (auto direction control)
+ * Protocol: Modbus RTU, 57600 baud, 8-E-1
+ *
+ * MQTT topics:
+ *   cetetherm/setpoint       — subscribe: set new setpoint (e.g. "23.5")
+ *   cetetherm/setpoint/state — publish: current setpoint value
+ *   cetetherm/sensors        — publish: controller input registers as JSON
+ *   cetetherm/status         — publish: status JSON every 10s
+ *   cetetherm/available      — LWT: "online" / "offline"
+ */
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <ArduinoOTA.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
+#include "config.h"
+
+// Modbus RTU inter-frame gap: 3.5 char times @ 57600 = ~0.7ms, use 2ms
+#define FRAME_GAP_MS 2
+#define CONTROLLER_ADDR 0xE2  // 226
+#define SENSOR_REG_COUNT 37   // Input registers 0-36
+#define SENSOR2_REG_START 1000
+#define SENSOR2_REG_COUNT 48  // Input registers 1000-1047
+
+// ---------------------------------------------------------------------------
+// Modbus CRC16
+// ---------------------------------------------------------------------------
+static uint16_t crc16(const uint8_t* data, size_t len) {
+    uint16_t crc = 0xFFFF;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int j = 0; j < 8; j++) {
+            if (crc & 1) crc = (crc >> 1) ^ 0xA001;
+            else         crc >>= 1;
+        }
+    }
+    return crc;
+}
+
+static bool crcValid(const uint8_t* frame, size_t len) {
+    if (len < 4) return false;
+    uint16_t expected = crc16(frame, len - 2);
+    uint16_t actual = frame[len - 2] | (frame[len - 1] << 8);
+    return expected == actual;
+}
+
+// ---------------------------------------------------------------------------
+// Response builders
+// ---------------------------------------------------------------------------
+static uint8_t respBuf[256];
+
+static size_t finalize(uint8_t* buf, size_t len) {
+    uint16_t crc = crc16(buf, len);
+    buf[len]     = crc & 0xFF;
+    buf[len + 1] = (crc >> 8) & 0xFF;
+    return len + 2;
+}
+
+static size_t fcResponse(uint8_t fc, uint8_t regCount, const uint16_t* values) {
+    respBuf[0] = CMO_ADDR;
+    respBuf[1] = fc;
+    respBuf[2] = regCount * 2;
+    for (int i = 0; i < regCount; i++) {
+        respBuf[3 + i * 2]     = (values[i] >> 8) & 0xFF;
+        respBuf[3 + i * 2 + 1] = values[i] & 0xFF;
+    }
+    return finalize(respBuf, 3 + regCount * 2);
+}
+
+static size_t exceptionResponse(uint8_t fc, uint8_t excCode) {
+    respBuf[0] = CMO_ADDR;
+    respBuf[1] = fc | 0x80;
+    respBuf[2] = excCode;
+    return finalize(respBuf, 3);
+}
+
+static size_t fc06Echo(const uint8_t* frame) {
+    memcpy(respBuf, frame, 6);
+    return finalize(respBuf, 6);
+}
+
+static size_t fc16Ack(const uint8_t* frame) {
+    memcpy(respBuf, frame, 6);
+    return finalize(respBuf, 6);
+}
+
+// ---------------------------------------------------------------------------
+// CMO State
+// ---------------------------------------------------------------------------
+static struct {
+    unsigned long startTime;
+    bool rebooting;
+    unsigned long rebootStart;
+
+    int16_t setpointRaw;       // current setpoint * 10
+    bool setpointReceived;     // true once master writes initial setpoint
+    bool notificationPending;
+    bool notificationAcked;
+
+    // Stats
+    uint32_t polls;
+    uint32_t fc06Count;
+    uint32_t fc16Count;
+    uint32_t bootQueries;
+    uint32_t fc04_40000;
+    uint32_t fc04_134;
+    uint32_t notifications;
+    uint32_t exceptions;
+    uint32_t unknown;
+} cmo;
+
+static void cmoInit(float setpointCelsius) {
+    cmo.startTime = millis();
+    cmo.rebooting = false;
+    cmo.rebootStart = 0;
+    cmo.setpointRaw = (int16_t)(setpointCelsius * 10);
+    cmo.setpointReceived = false;
+    cmo.notificationPending = false;
+    cmo.notificationAcked = false;
+    cmo.polls = 0;
+    cmo.fc06Count = 0;
+    cmo.fc16Count = 0;
+    cmo.bootQueries = 0;
+    cmo.fc04_40000 = 0;
+    cmo.fc04_134 = 0;
+    cmo.notifications = 0;
+    cmo.exceptions = 0;
+    cmo.unknown = 0;
+}
+
+static float elapsed() {
+    return (millis() - cmo.startTime) / 1000.0f;
+}
+
+static bool isRebooting() {
+    if (!cmo.rebooting) return false;
+    if ((millis() - cmo.rebootStart) >= (unsigned long)(REBOOT_DURATION * 1000)) {
+        cmo.rebooting = false;
+        Serial.println("[CMO] Reboot complete, back online");
+        return false;
+    }
+    return true;
+}
+
+static void triggerReboot() {
+    cmo.rebooting = true;
+    cmo.rebootStart = millis();
+    Serial.println("[CMO] REBOOT triggered (Exception 6)");
+}
+
+static int getBootStatus() {
+    float t = elapsed();
+    if (t < BOOT_PHASE0_TIME)  return -1;  // no response
+    if (t < BOOT_PHASE1B_TIME) return 3;   // early boot (hot-plug)
+    if (t < BOOT_PHASE2_TIME)  return 6;   // booting
+    if (t < BOOT_PHASE3_TIME)  return 38;  // ready for config
+    return 46;  // operational
+}
+
+// ---------------------------------------------------------------------------
+// Sensor sniffing state
+// ---------------------------------------------------------------------------
+static int16_t sensorRegs[SENSOR_REG_COUNT];
+static bool sensorsValid = false;
+static int16_t sensor2Regs[SENSOR2_REG_COUNT];
+static bool sensors2Valid = false;
+
+// Track last request to match responses
+static uint8_t lastReqAddr = 0;
+static uint8_t lastReqFC = 0;
+static uint16_t lastReqStartReg = 0;
+static uint16_t lastReqCount = 0;
+
+// ---------------------------------------------------------------------------
+// CMO register handler
+// ---------------------------------------------------------------------------
+static size_t handleCmoRequest(const uint8_t* frame, size_t frameLen) {
+    uint8_t fc = frame[1];
+
+    // Reboot phase: Exception Code 6 for all requests
+    if (isRebooting()) {
+        cmo.exceptions++;
+        return exceptionResponse(fc, 6);
+    }
+
+    // Phase 0: no response
+    int bootStatus = getBootStatus();
+    if (bootStatus < 0) return 0;
+
+    // FC03/FC04 — Read registers (8-byte request)
+    if ((fc == 3 || fc == 4) && frameLen == 8) {
+        uint16_t startReg = (frame[2] << 8) | frame[3];
+        uint16_t count    = (frame[4] << 8) | frame[5];
+
+        if (fc == 4) {  // Input registers
+            if (startReg == 39998 && count == 1) {
+                cmo.polls++;
+                uint16_t v = bootStatus;
+                return fcResponse(4, 1, &v);
+            }
+            if (startReg == 134 && count == 1) {
+                cmo.fc04_134++;
+                if (cmo.notificationPending) cmo.notificationAcked = true;
+                uint16_t v = (uint16_t)cmo.setpointRaw;
+                Serial.printf("[CMO] SETPOINT READ: %.1f°C\n", cmo.setpointRaw / 10.0f);
+                return fcResponse(4, 1, &v);
+            }
+            if (startReg == 40000 && count == 1) {
+                cmo.fc04_40000++;
+                uint16_t v = cmo.notificationPending ? 1 : 3;
+                return fcResponse(4, 1, &v);
+            }
+            if (startReg == 40001 && count == 3) {
+                if (cmo.notificationPending) {
+                    uint16_t vals[] = {3, 1, 134};
+                    return fcResponse(4, 3, vals);
+                } else {
+                    uint16_t vals[] = {0, 0, 0};
+                    return fcResponse(4, 3, vals);
+                }
+            }
+            if (startReg == 40150 && count == 1) {
+                cmo.fc04_40000++;
+                uint16_t v = 0;
+                return fcResponse(4, 1, &v);
+            }
+            if (startReg == 65535 && count == 1) {
+                cmo.bootQueries++;
+                uint16_t v = 2;
+                return fcResponse(4, 1, &v);
+            }
+            if (startReg == 65524 && count == 2) {
+                cmo.bootQueries++;
+                uint16_t vals[] = {4, 0};
+                return fcResponse(4, 2, vals);
+            }
+            if (startReg == 39920 && count == 9) {
+                cmo.bootQueries++;
+                uint16_t vals[] = {21313, 19245, 12611, 13875, 13369, 13123, 13112, 17731, 0};
+                return fcResponse(4, 9, vals);
+            }
+            if (startReg == 39930 && count == 5) {
+                cmo.bootQueries++;
+                uint16_t vals[] = {31082, 26994, 13914, 21092, 30322};
+                return fcResponse(4, 5, vals);
+            }
+            if (startReg == 39948 && count == 2) {
+                cmo.bootQueries++;
+                uint16_t vals[] = {0x83F9, 0x6987};
+                return fcResponse(4, 2, vals);
+            }
+            if (startReg == 42000 && count == 1) {
+                cmo.bootQueries++;
+                uint16_t v = 1;
+                return fcResponse(4, 1, &v);
+            }
+            if (startReg == 42003 && count == 1) {
+                cmo.bootQueries++;
+                uint16_t v = 1;
+                return fcResponse(4, 1, &v);
+            }
+            cmo.unknown++;
+            return 0;
+
+        } else {  // FC03 — Holding registers
+            if (startReg == 49985 && count == 1) {
+                cmo.polls++;
+                uint16_t v = 247;
+                return fcResponse(3, 1, &v);
+            }
+            if (startReg == 39900 && count == 1) {
+                cmo.polls++;
+                uint16_t v = 1;
+                return fcResponse(3, 1, &v);
+            }
+            if (startReg == 49996 && count == 4) {
+                cmo.bootQueries++;
+                uint16_t vals[] = {6304, 0, 2, 0};
+                return fcResponse(3, 4, vals);
+            }
+            if (startReg == 45500 && count == 3) {
+                cmo.bootQueries++;
+                uint16_t vals[] = {1, 5, 1};
+                return fcResponse(3, 3, vals);
+            }
+            if (startReg == 50105 && count == 1) {
+                cmo.bootQueries++;
+                uint16_t v = 1;
+                return fcResponse(3, 1, &v);
+            }
+            if (startReg == 65402 && count == 7) {
+                cmo.bootQueries++;
+                uint16_t vals[] = {14131, 14645, 13619, 12853, 13105, 12592, 12599};
+                return fcResponse(3, 7, vals);
+            }
+            cmo.unknown++;
+            return 0;
+        }
+    }
+
+    // FC06 — Write Single Register
+    if (fc == 6 && frameLen == 8) {
+        cmo.fc06Count++;
+        uint16_t reg = (frame[2] << 8) | frame[3];
+        int16_t val = (int16_t)((frame[4] << 8) | frame[5]);
+
+        if (reg == 134) {
+            Serial.printf("[CMO] Master wrote initial setpoint: %.1f°C\n", val / 10.0f);
+            if (!cmo.notificationPending && cmo.fc04_134 == 0) {
+                cmo.setpointRaw = val;
+            }
+            cmo.setpointReceived = true;
+        }
+        if (reg == 45000 && val == 3) {
+            if (cmo.notificationAcked) {
+                cmo.notificationPending = false;
+                cmo.notificationAcked = false;
+                cmo.notifications++;
+                Serial.println("[CMO] Notification acknowledged! Setpoint delivered.");
+            }
+        }
+        if (reg == 45102 && val == 1) {
+            size_t len = fc06Echo(frame);
+            triggerReboot();
+            return len;
+        }
+        return fc06Echo(frame);
+    }
+
+    // FC16 — Write Multiple Registers
+    if (fc == 16 && frameLen > 8) {
+        cmo.fc16Count++;
+        return fc16Ack(frame);
+    }
+
+    cmo.unknown++;
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Frame dispatcher — called for every complete frame from the bus
+// ---------------------------------------------------------------------------
+static void processFrame(const uint8_t* frame, size_t len) {
+    if (len < 4 || !crcValid(frame, len)) return;
+
+    uint8_t addr = frame[0];
+    uint8_t fc = frame[1];
+
+    // --- Track requests (to match responses later) ---
+    // A request is always 8 bytes for FC03/04/06
+    if (len == 8 && (fc == 3 || fc == 4 || fc == 6)) {
+        lastReqAddr = addr;
+        lastReqFC = fc;
+        lastReqStartReg = (frame[2] << 8) | frame[3];
+        lastReqCount = (frame[4] << 8) | frame[5];
+    }
+    // FC16 request: variable length, first 4 bytes are addr/fc/regHi/regLo
+    if (fc == 16 && len > 8) {
+        lastReqAddr = addr;
+        lastReqFC = fc;
+        lastReqStartReg = (frame[2] << 8) | frame[3];
+        lastReqCount = (frame[4] << 8) | frame[5];
+    }
+
+    // --- Handle CMO requests (addressed to us) ---
+    if (addr == CMO_ADDR) {
+        size_t respLen = handleCmoRequest(frame, len);
+        if (respLen > 0) {
+            Serial2.write(respBuf, respLen);
+        }
+        return;
+    }
+
+    // --- Sniff sensor data from controller responses ---
+    // Response from addr 226, FC04, with expected byte count for 37 regs
+    if (addr == CONTROLLER_ADDR && fc == 4 && len > 5) {
+        uint8_t byteCount = frame[2];
+        uint8_t expectedBytes = SENSOR_REG_COUNT * 2;  // 74
+
+        // Match: last request was to addr 226, FC04, regs 0-36
+        if (byteCount == expectedBytes &&
+            lastReqAddr == CONTROLLER_ADDR &&
+            lastReqFC == 4 &&
+            lastReqStartReg == 0 &&
+            lastReqCount == SENSOR_REG_COUNT) {
+
+            for (int i = 0; i < SENSOR_REG_COUNT; i++) {
+                sensorRegs[i] = (int16_t)((frame[3 + i * 2] << 8) | frame[3 + i * 2 + 1]);
+            }
+            sensorsValid = true;
+        }
+
+        // Match: last request was to addr 226, FC04, regs 1000-1047
+        uint8_t expected2 = SENSOR2_REG_COUNT * 2;  // 96
+        if (byteCount == expected2 &&
+            lastReqAddr == CONTROLLER_ADDR &&
+            lastReqFC == 4 &&
+            lastReqStartReg == SENSOR2_REG_START &&
+            lastReqCount == SENSOR2_REG_COUNT) {
+
+            for (int i = 0; i < SENSOR2_REG_COUNT; i++) {
+                sensor2Regs[i] = (int16_t)((frame[3 + i * 2] << 8) | frame[3 + i * 2 + 1]);
+            }
+            sensors2Valid = true;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MQTT
+// ---------------------------------------------------------------------------
+WiFiClient wifiClient;
+PubSubClient mqtt(wifiClient);
+
+static unsigned long lastStatusPublish = 0;
+static int16_t lastPublishedSetpoint = -1;  // track to detect changes
+
+static void mqttCallback(char* topic, byte* payload, unsigned int length) {
+    if (strcmp(topic, TOPIC_SETPOINT) == 0) {
+        char buf[16];
+        size_t n = min((unsigned int)sizeof(buf) - 1, length);
+        memcpy(buf, payload, n);
+        buf[n] = 0;
+
+        float sp = atof(buf);
+        if (sp >= 5.0f && sp <= 35.0f) {
+            cmo.setpointRaw = (int16_t)(sp * 10);
+            cmo.setpointReceived = true;
+            cmo.notificationPending = true;
+            cmo.notificationAcked = false;
+            Serial.printf("[MQTT] Setpoint changed to %.1f°C\n", sp);
+
+            char state[8];
+            snprintf(state, sizeof(state), "%.1f", sp);
+            mqtt.publish(TOPIC_SETPOINT_STATE, state, true);
+        }
+    }
+}
+
+static void mqttReconnect() {
+    if (mqtt.connected()) return;
+
+    Serial.print("[MQTT] Connecting...");
+    if (mqtt.connect(MQTT_CLIENT, MQTT_USER, MQTT_PASS,
+                     TOPIC_AVAILABLE, 0, true, "offline")) {
+        Serial.println(" connected");
+        mqtt.publish(TOPIC_AVAILABLE, "online", true);
+        mqtt.subscribe(TOPIC_SETPOINT);
+        lastPublishedSetpoint = -1;  // force re-publish on next loop
+    } else {
+        Serial.printf(" failed (rc=%d)\n", mqtt.state());
+    }
+}
+
+static void publishStatus() {
+    JsonDocument doc;
+    doc["fw"] = FW_VERSION;
+    doc["setpoint"] = cmo.setpointRaw / 10.0f;
+    doc["boot_status"] = getBootStatus();
+    doc["rebooting"] = cmo.rebooting;
+    doc["notification"] = cmo.notificationPending ? "pending" : "idle";
+    doc["polls"] = cmo.polls;
+    doc["fc06"] = cmo.fc06Count;
+    doc["fc16"] = cmo.fc16Count;
+    doc["boot_queries"] = cmo.bootQueries;
+    doc["setpoint_reads"] = cmo.fc04_134;
+    doc["delivered"] = cmo.notifications;
+    doc["exceptions"] = cmo.exceptions;
+    doc["uptime_s"] = millis() / 1000;
+
+    char buf[300];
+    serializeJson(doc, buf, sizeof(buf));
+    mqtt.publish(TOPIC_STATUS, buf);
+}
+
+// Register name lookup — NULL means use numeric key
+static const char* sensorRegName(int reg) {
+    switch (reg) {
+        case 0:  return "BT2_supply";         // Framledning
+        case 1:  return "BT3_return";          // Returledning
+        case 2:  return "BT4_coldwater";       // Kallvatten
+        case 3:  return "BT38_hotwater_out";   // Varmvatten ut
+        case 4:  return "BT68_primary_in";     // Primär in
+        case 5:  return "BT69_1_pri_ret_heat"; // Primär retur (värme)
+        case 6:  return "BT69_2_pri_ret_hw";   // Primär retur (vatten)
+        case 7:  return "outdoor_avg";         // Utetemp medel
+        case 8:  return "outdoor_avg2";        // Utetemp medel
+        case 9:  return "ext_sensor";          // Extern sensor (disconnected)
+        case 10: return "BT1_outdoor";         // Utetemp
+        case 14: return "BP17_pri_press_in";   // Primärtryck in (bar)
+        case 15: return "BP18_pri_press_out";  // Primärtryck ut (bar)
+        case 16: return "BP19_heat_press";     // Värmetryck (bar)
+        case 17: return "BF4_hw_flow";         // Varmvattenflöde
+        case 18: return "hw_power";            // Active during HW draw
+        case 19: return "hw_mode";             // 7=idle, 1=HW active
+        case 20: return "QN11_2_ctrl_hw";      // Correlates with reg 30 (HW valve)
+        case 21: return "QN11_1_ctrl_heat";    // Correlates with reg 31 (heat valve)
+        case 22: return "hw_energy";           // Active during HW draw
+        case 23: return "hw_reg23";            // Active during HW draw
+        case 24: return "hw_reg24";            // Active during HW draw
+        case 25: return "supply_target";       // ~48 idle, changes during HW
+        case 26: return "hw_reg26";            // Active during HW draw
+        case 30: return "QN11_2_pos_hw";       // Ventil varmvatten (raw/32000 = %)
+        case 31: return "QN11_1_pos_heat";     // Ventil värme (raw/32000 = %)
+        case 35: return "QN11_2_runtime";      // Motionering (min)
+        default: return nullptr;
+    }
+}
+
+static void publishSensors() {
+    if (!sensorsValid) return;
+
+    JsonDocument doc;
+    for (int i = 0; i < SENSOR_REG_COUNT; i++) {
+        const char* name = sensorRegName(i);
+        if (name) {
+            doc[name] = sensorRegs[i];
+        } else {
+            doc[String(i)] = sensorRegs[i];
+        }
+    }
+
+    char buf[768];
+    serializeJson(doc, buf, sizeof(buf));
+    mqtt.publish(TOPIC_SENSORS, buf);
+}
+
+static void publishSensors2() {
+    if (!sensors2Valid) return;
+
+    JsonDocument doc;
+    for (int i = 0; i < SENSOR2_REG_COUNT; i++) {
+        doc[String(SENSOR2_REG_START + i)] = sensor2Regs[i];
+    }
+
+    char buf[800];
+    serializeJson(doc, buf, sizeof(buf));
+    mqtt.publish(TOPIC_SENSORS2, buf);
+}
+
+// ---------------------------------------------------------------------------
+// UART / gap-based frame detection
+// ---------------------------------------------------------------------------
+static uint8_t uartBuf[512];
+static size_t uartBufLen = 0;
+static unsigned long lastByteTime = 0;
+
+static void processUart() {
+    // Read available bytes
+    while (Serial2.available()) {
+        if (uartBufLen < sizeof(uartBuf)) {
+            uartBuf[uartBufLen++] = Serial2.read();
+        } else {
+            Serial2.read();  // discard overflow
+        }
+        lastByteTime = millis();
+    }
+
+    // Complete frame when silence gap detected
+    if (uartBufLen > 0 && (millis() - lastByteTime) >= FRAME_GAP_MS) {
+        processFrame(uartBuf, uartBufLen);
+        uartBufLen = 0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Setup & Loop
+// ---------------------------------------------------------------------------
+void setup() {
+    Serial.begin(115200);
+    Serial.println();
+    Serial.printf("Cetetherm CMO Impersonation v%s — ESP32\n", FW_VERSION);
+    Serial.printf("RS-485: UART2 @ %d baud, 8-E-1\n", RS485_BAUD);
+    Serial.printf("Pins: RX=GPIO%d, TX=GPIO%d\n", RS485_RX_PIN, RS485_TX_PIN);
+
+    Serial2.begin(RS485_BAUD, SERIAL_8E1, RS485_RX_PIN, RS485_TX_PIN);
+
+    cmoInit(22.0f);
+    Serial.println("Boot sequence: 3s silent -> 3 -> 6 -> 38 -> 46 -> reboot -> 46");
+    Serial.println("Sensor sniffing: addr 226 input regs 0-36 + 1000-1047");
+
+    // WiFi
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    Serial.printf("Connecting to WiFi '%s'", WIFI_SSID);
+    unsigned long wifiStart = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - wifiStart < 10000) {
+        delay(250);
+        Serial.print(".");
+    }
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.printf(" connected! IP: %s\n", WiFi.localIP().toString().c_str());
+    } else {
+        Serial.println(" FAILED (will retry in background)");
+    }
+
+    // OTA
+    ArduinoOTA.setHostname(MQTT_CLIENT);  // "cetetherm-cmo"
+    ArduinoOTA.onStart([]() { Serial.println("[OTA] Update starting..."); });
+    ArduinoOTA.onEnd([]() { Serial.println("\n[OTA] Done!"); });
+    ArduinoOTA.onError([](ota_error_t error) { Serial.printf("[OTA] Error %u\n", error); });
+    ArduinoOTA.begin();
+
+    // MQTT — buffer needs to fit sensor JSON (~500 bytes)
+    mqtt.setServer(MQTT_BROKER, MQTT_PORT);
+    mqtt.setCallback(mqttCallback);
+    mqtt.setBufferSize(1024);
+}
+
+void loop() {
+    // RS-485 frame processing — highest priority
+    processUart();
+
+    // WiFi reconnect
+    if (WiFi.status() != WL_CONNECTED) {
+        static unsigned long lastWifiRetry = 0;
+        if (millis() - lastWifiRetry > 30000) {
+            WiFi.reconnect();
+            lastWifiRetry = millis();
+        }
+    }
+
+    // MQTT
+    if (WiFi.status() == WL_CONNECTED) {
+        if (!mqtt.connected()) {
+            static unsigned long lastMqttRetry = 0;
+            if (millis() - lastMqttRetry > 5000) {
+                mqttReconnect();
+                lastMqttRetry = millis();
+            }
+        }
+        mqtt.loop();
+        ArduinoOTA.handle();
+
+        // Re-publish setpoint/state when it changes — only after master has written it
+        if (cmo.setpointReceived && cmo.setpointRaw != lastPublishedSetpoint) {
+            lastPublishedSetpoint = cmo.setpointRaw;
+            char state[8];
+            snprintf(state, sizeof(state), "%.1f", cmo.setpointRaw / 10.0f);
+            mqtt.publish(TOPIC_SETPOINT_STATE, state, true);
+        }
+
+        // Publish status + sensors periodically
+        if (millis() - lastStatusPublish > STATUS_INTERVAL_MS) {
+            publishStatus();
+            publishSensors();
+            publishSensors2();
+            lastStatusPublish = millis();
+        }
+    }
+}
