@@ -14,7 +14,8 @@
  * MQTT topics:
  *   cetetherm/setpoint       — subscribe: set new setpoint (e.g. "23.5")
  *   cetetherm/setpoint/state — publish: current setpoint value
- *   cetetherm/sensors        — publish: controller input registers as JSON
+ *   cetetherm/sensors        — publish: controller input registers as JSON (scaled)
+ *   cetetherm/rmu            — publish: RMU (addr 168) input registers as JSON
  *   cetetherm/status         — publish: status JSON every 10s
  *   cetetherm/available      — LWT: "online" / "offline"
  */
@@ -26,9 +27,15 @@
 #include <ArduinoJson.h>
 #include "config.h"
 
+// Forward declarations
+static void mqttLog(const char* fmt, ...);
+static uint8_t uartBuf[512];
+static size_t uartBufLen = 0;
+
 // Modbus RTU inter-frame gap: 3.5 char times @ 57600 = ~0.7ms, use 2ms
 #define FRAME_GAP_MS 2
 #define CONTROLLER_ADDR 0xE2  // 226
+#define RMU_ADDR        0xA8  // 168
 #define SENSOR_REG_COUNT 37   // Input registers 0-36
 #define SENSOR2_REG_START 1000
 #define SENSOR2_REG_COUNT 48  // Input registers 1000-1047
@@ -147,7 +154,7 @@ static bool isRebooting() {
     if (!cmo.rebooting) return false;
     if ((millis() - cmo.rebootStart) >= (unsigned long)(REBOOT_DURATION * 1000)) {
         cmo.rebooting = false;
-        Serial.println("[CMO] Reboot complete, back online");
+        mqttLog("[CMO] Reboot complete, back online\n");
         return false;
     }
     return true;
@@ -156,7 +163,7 @@ static bool isRebooting() {
 static void triggerReboot() {
     cmo.rebooting = true;
     cmo.rebootStart = millis();
-    Serial.println("[CMO] REBOOT triggered (Exception 6)");
+    mqttLog("[CMO] REBOOT triggered (Exception 6)\n");
 }
 
 static int getBootStatus() {
@@ -175,6 +182,11 @@ static int16_t sensorRegs[SENSOR_REG_COUNT];
 static bool sensorsValid = false;
 static int16_t sensor2Regs[SENSOR2_REG_COUNT];
 static bool sensors2Valid = false;
+// RMU: master writes to RMU (it's a display), so we sniff write requests
+#define RMU_MAX_REG 256
+static int16_t rmuRegs[RMU_MAX_REG];
+static bool rmuRegSeen[RMU_MAX_REG];  // tracks which regs have been written
+static bool rmuValid = false;
 
 // Track last request to match responses
 static uint8_t lastReqAddr = 0;
@@ -213,7 +225,7 @@ static size_t handleCmoRequest(const uint8_t* frame, size_t frameLen) {
                 cmo.fc04_134++;
                 if (cmo.notificationPending) cmo.notificationAcked = true;
                 uint16_t v = (uint16_t)cmo.setpointRaw;
-                Serial.printf("[CMO] SETPOINT READ: %.1f°C\n", cmo.setpointRaw / 10.0f);
+                mqttLog("[CMO] SETPOINT READ: %.1f°C\n", cmo.setpointRaw / 10.0f);
                 return fcResponse(4, 1, &v);
             }
             if (startReg == 40000 && count == 1) {
@@ -316,7 +328,7 @@ static size_t handleCmoRequest(const uint8_t* frame, size_t frameLen) {
         int16_t val = (int16_t)((frame[4] << 8) | frame[5]);
 
         if (reg == 134) {
-            Serial.printf("[CMO] Master wrote initial setpoint: %.1f°C\n", val / 10.0f);
+            mqttLog("[CMO] Master wrote initial setpoint: %.1f°C\n", val / 10.0f);
             if (!cmo.notificationPending && cmo.fc04_134 == 0) {
                 cmo.setpointRaw = val;
             }
@@ -327,7 +339,7 @@ static size_t handleCmoRequest(const uint8_t* frame, size_t frameLen) {
                 cmo.notificationPending = false;
                 cmo.notificationAcked = false;
                 cmo.notifications++;
-                Serial.println("[CMO] Notification acknowledged! Setpoint delivered.");
+                mqttLog("[CMO] Notification acknowledged! Setpoint delivered.\n");
             }
         }
         if (reg == 45102 && val == 1) {
@@ -415,6 +427,31 @@ static void processFrame(const uint8_t* frame, size_t len) {
             sensors2Valid = true;
         }
     }
+
+    // --- Sniff RMU (addr 168) write requests ---
+    // The master pushes data to the RMU display via FC06/FC16
+    if (addr == RMU_ADDR && fc == 6 && len == 8) {
+        uint16_t reg = (frame[2] << 8) | frame[3];
+        int16_t val = (int16_t)((frame[4] << 8) | frame[5]);
+        if (reg < RMU_MAX_REG) {
+            rmuRegs[reg] = val;
+            rmuRegSeen[reg] = true;
+            rmuValid = true;
+        }
+    }
+    if (addr == RMU_ADDR && fc == 16 && len > 8) {
+        uint16_t startReg = (frame[2] << 8) | frame[3];
+        uint16_t count = (frame[4] << 8) | frame[5];
+        uint8_t byteCount = frame[6];
+        if (byteCount == count * 2 && startReg + count <= RMU_MAX_REG &&
+            len >= (size_t)(7 + byteCount + 2)) {
+            for (uint16_t i = 0; i < count; i++) {
+                rmuRegs[startReg + i] = (int16_t)((frame[7 + i * 2] << 8) | frame[7 + i * 2 + 1]);
+                rmuRegSeen[startReg + i] = true;
+            }
+            rmuValid = true;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -422,6 +459,22 @@ static void processFrame(const uint8_t* frame, size_t len) {
 // ---------------------------------------------------------------------------
 WiFiClient wifiClient;
 PubSubClient mqtt(wifiClient);
+
+// Printf-style logger: writes to Serial AND publishes to MQTT
+static void mqttLog(const char* fmt, ...) {
+    char buf[200];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    Serial.print(buf);
+    if (mqtt.connected()) {
+        // Strip trailing newline for cleaner MQTT messages
+        size_t len = strlen(buf);
+        while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) buf[--len] = 0;
+        if (len > 0) mqtt.publish(TOPIC_LOG, buf);
+    }
+}
 
 static unsigned long lastStatusPublish = 0;
 static int16_t lastPublishedSetpoint = -1;  // track to detect changes
@@ -439,7 +492,7 @@ static void mqttCallback(char* topic, byte* payload, unsigned int length) {
             cmo.setpointReceived = true;
             cmo.notificationPending = true;
             cmo.notificationAcked = false;
-            Serial.printf("[MQTT] Setpoint changed to %.1f°C\n", sp);
+            mqttLog("[MQTT] Setpoint changed to %.1f°C\n", sp);
 
             char state[8];
             snprintf(state, sizeof(state), "%.1f", sp);
@@ -518,17 +571,42 @@ static const char* sensorRegName(int reg) {
     }
 }
 
+// Apply physical scaling to a sensor register value
+static void addScaledSensor(JsonDocument& doc, const char* key, int reg, int16_t raw) {
+    switch (reg) {
+        // Temperatures: ÷10 = °C
+        case 0: case 1: case 2: case 3: case 4:
+        case 5: case 6: case 7: case 8: case 10:
+        case 25:
+            doc[key] = raw / 10.0f;
+            break;
+        // Pressures: ÷1000 = bar
+        case 14: case 15: case 16:
+            doc[key] = raw / 1000.0f;
+            break;
+        // Valve control signals and positions: ÷320 = %
+        case 20: case 21: case 30: case 31:
+            doc[key] = raw / 320.0f;
+            break;
+        // Everything else: raw integer
+        default:
+            doc[key] = raw;
+            break;
+    }
+}
+
 static void publishSensors() {
     if (!sensorsValid) return;
 
     JsonDocument doc;
     for (int i = 0; i < SENSOR_REG_COUNT; i++) {
         const char* name = sensorRegName(i);
-        if (name) {
-            doc[name] = sensorRegs[i];
-        } else {
-            doc[String(i)] = sensorRegs[i];
+        char numKey[4];
+        if (!name) {
+            snprintf(numKey, sizeof(numKey), "%d", i);
+            name = numKey;
         }
+        addScaledSensor(doc, name, i, sensorRegs[i]);
     }
 
     char buf[768];
@@ -549,11 +627,24 @@ static void publishSensors2() {
     mqtt.publish(TOPIC_SENSORS2, buf);
 }
 
+static void publishRmu() {
+    if (!rmuValid) return;
+
+    JsonDocument doc;
+    for (uint16_t i = 0; i < RMU_MAX_REG; i++) {
+        if (rmuRegSeen[i]) {
+            doc[String(i)] = rmuRegs[i];
+        }
+    }
+
+    char buf[1024];
+    serializeJson(doc, buf, sizeof(buf));
+    mqtt.publish(TOPIC_RMU, buf);
+}
+
 // ---------------------------------------------------------------------------
 // UART / gap-based frame detection
 // ---------------------------------------------------------------------------
-static uint8_t uartBuf[512];
-static size_t uartBufLen = 0;
 static unsigned long lastByteTime = 0;
 
 static void processUart() {
@@ -588,7 +679,7 @@ void setup() {
 
     cmoInit(22.0f);
     Serial.println("Boot sequence: 3s silent -> 3 -> 6 -> 38 -> 46 -> reboot -> 46");
-    Serial.println("Sensor sniffing: addr 226 input regs 0-36 + 1000-1047");
+    Serial.println("Sensor sniffing: addr 226 regs 0-36 + 1000-1047, addr 168 (RMU)");
 
     // WiFi
     WiFi.mode(WIFI_STA);
@@ -656,6 +747,7 @@ void loop() {
             publishStatus();
             publishSensors();
             publishSensors2();
+            publishRmu();
             lastStatusPublish = millis();
         }
     }

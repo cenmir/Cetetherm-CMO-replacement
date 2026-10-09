@@ -84,76 +84,79 @@ pio run -e esp32-ota -t upload
 | Topic | Interval | Description |
 |-------|----------|-------------|
 | `cetetherm/setpoint/state` | On change | Current setpoint value (retained) |
-| `cetetherm/sensors` | 10s | Controller sensor data as JSON (named keys) |
+| `cetetherm/sensors` | 10s | Controller sensor data as JSON (scaled values, named keys) |
 | `cetetherm/sensors2` | 10s | Controller sensor data as JSON (regs 1000-1047, numeric keys) |
+| `cetetherm/rmu` | 10s | RMU (wall display, addr 168) input registers as JSON |
 | `cetetherm/status` | 10s | Firmware status: version, uptime, poll counts, notification state |
 | `cetetherm/available` | LWT | `"online"` / `"offline"` |
 
 ## Sensor Data
 
-The `cetetherm/sensors` topic publishes a JSON object with named keys for identified registers and numeric keys for unknown ones. Values are raw integers from the Modbus registers.
+The `cetetherm/sensors` topic publishes a JSON object with named keys for identified registers and numeric keys for unknown ones. Values are pre-scaled to physical units (°C, bar, %).
 
 ### Register Map
 
-| JSON Key | Reg | Description | Scaling |
-|----------|-----|-------------|---------|
-| `BT2_supply` | 0 | Supply temperature (framledning) | ÷10 = °C |
-| `BT3_return` | 1 | Return temperature (returledning) | ÷10 = °C |
-| `BT4_coldwater` | 2 | Cold water temperature (kallvatten) | ÷10 = °C |
-| `BT38_hotwater_out` | 3 | Hot water outlet (varmvatten ut) | ÷10 = °C |
-| `BT68_primary_in` | 4 | Primary inlet temperature | ÷10 = °C |
-| `BT69_1_pri_ret_heat` | 5 | Primary return, heating side | ÷10 = °C |
-| `BT69_2_pri_ret_hw` | 6 | Primary return, hot water side | ÷10 = °C |
-| `outdoor_avg` | 7 | Outdoor temperature average | ÷10 = °C |
-| `outdoor_avg2` | 8 | Outdoor temperature average 2 | ÷10 = °C |
-| `ext_sensor` | 9 | External sensor | -32768 = disconnected |
-| `BT1_outdoor` | 10 | Outdoor temperature (utetemp) | ÷10 = °C |
-| `BP17_pri_press_in` | 14 | Primary pressure in | ÷1000 = bar |
-| `BP18_pri_press_out` | 15 | Primary pressure out | ÷1000 = bar |
-| `BP19_heat_press` | 16 | Heating circuit pressure | ÷1000 = bar |
-| `BF4_hw_flow` | 17 | Hot water flow rate | unknown unit |
-| `hw_power` | 18 | HW heating power | active during HW draw |
+| JSON Key | Reg | Description | Unit |
+|----------|-----|-------------|------|
+| `BT2_supply` | 0 | Supply temperature (framledning) | °C |
+| `BT3_return` | 1 | Return temperature (returledning) | °C |
+| `BT4_coldwater` | 2 | Cold water temperature (kallvatten) | °C |
+| `BT38_hotwater_out` | 3 | Hot water outlet (varmvatten ut) | °C |
+| `BT68_primary_in` | 4 | Primary inlet temperature | °C |
+| `BT69_1_pri_ret_heat` | 5 | Primary return, heating side | °C |
+| `BT69_2_pri_ret_hw` | 6 | Primary return, hot water side | °C |
+| `outdoor_avg` | 7 | Outdoor temperature average | °C |
+| `outdoor_avg2` | 8 | Outdoor temperature average 2 | °C |
+| `ext_sensor` | 9 | External sensor | raw (-32768 = disconnected) |
+| `BT1_outdoor` | 10 | Outdoor temperature (utetemp) | °C |
+| `BP17_pri_press_in` | 14 | Primary pressure in | bar |
+| `BP18_pri_press_out` | 15 | Primary pressure out | bar |
+| `BP19_heat_press` | 16 | Heating circuit pressure | bar |
+| `BF4_hw_flow` | 17 | Hot water flow rate | raw |
+| `hw_power` | 18 | HW heating power | raw |
 | `hw_mode` | 19 | Hot water mode | 7 = idle, 1 = active |
-| `QN11_2_ctrl_hw` | 20 | HW valve control signal | ÷32000 = fraction |
-| `QN11_1_ctrl_heat` | 21 | Heat valve control signal | ÷32000 = fraction |
-| `hw_energy` | 22 | HW energy | active during HW draw |
-| `hw_reg23` | 23 | Unknown (HW related) | active during HW draw |
-| `hw_reg24` | 24 | Unknown (HW related) | active during HW draw |
-| `supply_target` | 25 | Calculated supply target temp | ÷10 = °C |
-| `hw_reg26` | 26 | Unknown (HW related) | active during HW draw |
-| `QN11_2_pos_hw` | 30 | HW valve position | ÷32000 = fraction (0–100%) |
-| `QN11_1_pos_heat` | 31 | Heat valve position | ÷32000 = fraction (0–100%) |
+| `QN11_2_ctrl_hw` | 20 | HW valve control signal | % |
+| `QN11_1_ctrl_heat` | 21 | Heat valve control signal | % |
+| `hw_energy` | 22 | HW energy | raw |
+| `hw_reg23` | 23 | Unknown (HW related) | raw |
+| `hw_reg24` | 24 | Unknown (HW related) | raw |
+| `supply_target` | 25 | Calculated supply target temp | °C |
+| `hw_reg26` | 26 | Unknown (HW related) | raw |
+| `QN11_2_pos_hw` | 30 | HW valve position | % |
+| `QN11_1_pos_heat` | 31 | Heat valve position | % |
 | `QN11_2_runtime` | 35 | HW valve exercise time (motionering) | minutes |
-| 11–13, 27–29, 32–34, 36 | — | Unknown registers | numeric JSON keys |
+| 11–13, 27–29, 32–34, 36 | — | Unknown registers | raw (numeric JSON keys) |
 
 ### Example JSON
 
 ```json
 {
-  "BT2_supply": 489,
-  "BT3_return": 378,
-  "BT4_coldwater": 133,
-  "BT38_hotwater_out": 512,
-  "BT68_primary_in": 689,
-  "BT69_1_pri_ret_heat": 351,
-  "BT69_2_pri_ret_hw": 351,
-  "outdoor_avg": -13,
-  "outdoor_avg2": -14,
+  "BT2_supply": 48.9,
+  "BT3_return": 37.8,
+  "BT4_coldwater": 13.3,
+  "BT38_hotwater_out": 51.2,
+  "BT68_primary_in": 68.9,
+  "BT69_1_pri_ret_heat": 35.1,
+  "BT69_2_pri_ret_hw": 35.1,
+  "outdoor_avg": -1.3,
+  "outdoor_avg2": -1.4,
   "ext_sensor": -32768,
-  "BT1_outdoor": -17,
+  "BT1_outdoor": -1.7,
   "11": 0,
-  "BP17_pri_press_in": 10355,
-  "BP18_pri_press_out": 5901,
-  "BP19_heat_press": 1310,
+  "BP17_pri_press_in": 10.355,
+  "BP18_pri_press_out": 5.901,
+  "BP19_heat_press": 1.31,
   "BF4_hw_flow": 0,
   "hw_mode": 7,
-  "QN11_2_pos_hw": 0,
-  "QN11_1_pos_heat": 2592,
+  "QN11_2_pos_hw": 0.0,
+  "QN11_1_pos_heat": 8.1,
   "QN11_2_runtime": 10000
 }
 ```
 
-To convert: `BT2_supply` 489 → 48.9°C, `BP17_pri_press_in` 10355 → 10.355 bar, `QN11_1_pos_heat` 2592/32000 → 8.1%.
+### RMU Data
+
+The `cetetherm/rmu` topic publishes register values written by the bus master to the RMU wall display (addr 168). The master pushes display data to the RMU via FC06/FC16 writes. Keys are numeric register addresses. The register map is not yet decoded — observe the data to identify useful values.
 
 ## How It Works
 
