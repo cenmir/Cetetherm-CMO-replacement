@@ -188,6 +188,51 @@ static int16_t rmuRegs[RMU_MAX_REG];
 static bool rmuRegSeen[RMU_MAX_REG];  // tracks which regs have been written
 static bool rmuValid = false;
 
+// Generic bus capture: every register block on the bus that is not ours
+// (master writes via FC06/FC16, slave answers to FC03/FC04), keyed by
+// (addr, kind, start). Published on change to cetetherm/bus/<addr>/<kind>/<start>
+// so unknown commands (e.g. RMU forced control) can be found by diffing.
+#define BUS_MAX_BLOCKS     32
+#define BUS_MAX_REGS       64
+#define BUS_MIN_GAP_MS     100   // spacing between bus publishes (keeps UART serviced)
+#define BUS_REFRESH_MS     60000 // republish every block at least this often
+enum BusKind : uint8_t { BUS_W = 0, BUS_R3 = 3, BUS_R4 = 4 };
+struct BusBlock {
+    uint8_t addr;
+    BusKind kind;
+    uint16_t start;
+    uint16_t count;
+    int16_t vals[BUS_MAX_REGS];
+    bool dirty;
+    unsigned long lastPub;
+};
+static BusBlock busBlocks[BUS_MAX_BLOCKS];
+static int busBlockCount = 0;
+static uint32_t busDropped = 0;  // blocks that did not fit in the table
+
+static void busCapture(uint8_t addr, BusKind kind, uint16_t start,
+                       uint16_t count, const uint8_t* data) {
+    if (count > BUS_MAX_REGS) count = BUS_MAX_REGS;
+    BusBlock* b = nullptr;
+    for (int i = 0; i < busBlockCount; i++) {
+        BusBlock& c = busBlocks[i];
+        if (c.addr == addr && c.kind == kind && c.start == start && c.count == count) {
+            b = &c;
+            break;
+        }
+    }
+    if (!b) {
+        if (busBlockCount >= BUS_MAX_BLOCKS) { busDropped++; return; }
+        b = &busBlocks[busBlockCount++];
+        b->addr = addr; b->kind = kind; b->start = start; b->count = count;
+        b->dirty = true; b->lastPub = 0;
+    }
+    for (uint16_t i = 0; i < count; i++) {
+        int16_t v = (int16_t)((data[i * 2] << 8) | data[i * 2 + 1]);
+        if (b->vals[i] != v) { b->vals[i] = v; b->dirty = true; }
+    }
+}
+
 // Track last request to match responses
 static uint8_t lastReqAddr = 0;
 static uint8_t lastReqFC = 0;
@@ -394,6 +439,20 @@ static void processFrame(const uint8_t* frame, size_t len) {
         return;
     }
 
+    // --- Generic bus capture (everything that is not the CMO) ---
+    if (fc == 16 && len > 9) {  // master write request: addr fc start count bytes data crc
+        uint16_t start = (frame[2] << 8) | frame[3];
+        uint16_t count = (frame[4] << 8) | frame[5];
+        if (frame[6] == count * 2 && len == (size_t)(9 + frame[6]))
+            busCapture(addr, BUS_W, start, count, &frame[7]);
+    } else if (fc == 6 && len == 8) {  // single write (request and echo are identical)
+        uint16_t start = (frame[2] << 8) | frame[3];
+        busCapture(addr, BUS_W, start, 1, &frame[4]);
+    } else if ((fc == 3 || fc == 4) && len > 5 && len == (size_t)(5 + frame[2]) &&
+               lastReqAddr == addr && lastReqFC == fc && frame[2] == lastReqCount * 2) {
+        busCapture(addr, fc == 3 ? BUS_R3 : BUS_R4, lastReqStartReg, lastReqCount, &frame[3]);
+    }
+
     // --- Sniff sensor data from controller responses ---
     // Response from addr 226, FC04, with expected byte count for 37 regs
     if (addr == CONTROLLER_ADDR && fc == 4 && len > 5) {
@@ -531,8 +590,10 @@ static void publishStatus() {
     doc["delivered"] = cmo.notifications;
     doc["exceptions"] = cmo.exceptions;
     doc["uptime_s"] = millis() / 1000;
+    doc["bus_blocks"] = busBlockCount;
+    doc["bus_dropped"] = busDropped;
 
-    char buf[300];
+    char buf[400];
     serializeJson(doc, buf, sizeof(buf));
     mqtt.publish(TOPIC_STATUS, buf);
 }
@@ -642,6 +703,41 @@ static void publishRmu() {
     mqtt.publish(TOPIC_RMU, buf);
 }
 
+// Publish at most one bus block per call, spaced BUS_MIN_GAP_MS apart, so a
+// burst of changes never stalls the UART long enough to miss a CMO poll.
+static void publishBusOne() {
+    static unsigned long lastBusPub = 0;
+    static int next = 0;  // round-robin so one busy block cannot starve the rest
+    unsigned long now = millis();
+    if (now - lastBusPub < BUS_MIN_GAP_MS || busBlockCount == 0) return;
+
+    for (int n = 0; n < busBlockCount; n++) {
+        int i = (next + n) % busBlockCount;
+        BusBlock& b = busBlocks[i];
+        if (!b.dirty && now - b.lastPub < BUS_REFRESH_MS) continue;
+
+        char topic[48];
+        const char* kind = b.kind == BUS_W ? "w" : (b.kind == BUS_R3 ? "r3" : "r4");
+        snprintf(topic, sizeof(topic), "%s/%u/%s/%u", TOPIC_BUS, b.addr, kind, b.start);
+
+        char buf[BUS_MAX_REGS * 7 + 4];
+        size_t pos = 0;
+        buf[pos++] = '[';
+        for (uint16_t k = 0; k < b.count; k++) {
+            pos += snprintf(buf + pos, sizeof(buf) - pos, k ? ",%d" : "%d", b.vals[k]);
+        }
+        buf[pos++] = ']';
+        buf[pos] = 0;
+
+        mqtt.publish(topic, buf);
+        b.dirty = false;
+        b.lastPub = now;
+        lastBusPub = now;
+        next = i + 1;
+        return;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // UART / gap-based frame detection
 // ---------------------------------------------------------------------------
@@ -675,6 +771,7 @@ void setup() {
     Serial.printf("RS-485: UART2 @ %d baud, 8-E-1\n", RS485_BAUD);
     Serial.printf("Pins: RX=GPIO%d, TX=GPIO%d\n", RS485_RX_PIN, RS485_TX_PIN);
 
+    Serial2.setRxBufferSize(2048);  // headroom while an MQTT publish blocks the loop
     Serial2.begin(RS485_BAUD, SERIAL_8E1, RS485_RX_PIN, RS485_TX_PIN);
 
     cmoInit(22.0f);
@@ -750,5 +847,6 @@ void loop() {
             publishRmu();
             lastStatusPublish = millis();
         }
+        publishBusOne();
     }
 }

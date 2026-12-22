@@ -1,6 +1,6 @@
 #pragma once
 
-#define FW_VERSION "5.6"
+#define FW_VERSION "5.7"
 
 #include "secrets.h"  // WIFI_SSID, WIFI_PASSWORD, MQTT_USER, MQTT_PASS (.gitignored)
 
@@ -18,6 +18,7 @@
 #define TOPIC_SENSORS2       "cetetherm/sensors2"         // publish: input regs 1000-1047 JSON
 #define TOPIC_RMU            "cetetherm/rmu"              // publish: RMU (addr 168) write-sniff JSON
 #define TOPIC_LOG            "cetetherm/log"              // publish: serial log over MQTT
+#define TOPIC_BUS            "cetetherm/bus"              // publish: <addr>/<w|r3|r4>/<start> → JSON array, on change
 
 // ---- RS-485 UART ----
 // TTL485-v2.0 board with MAX13487 (auto direction control)
