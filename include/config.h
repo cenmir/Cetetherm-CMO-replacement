@@ -1,6 +1,6 @@
 #pragma once
 
-#define FW_VERSION "5.7"
+#define FW_VERSION "5.8"
 
 #include "secrets.h"  // WIFI_SSID, WIFI_PASSWORD, MQTT_USER, MQTT_PASS (.gitignored)
 

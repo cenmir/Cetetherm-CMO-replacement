@@ -88,11 +88,14 @@ pio run -e esp32-ota -t upload
 | `cetetherm/sensors2` | 10s | Controller sensor data as JSON (regs 1000-1047, numeric keys) |
 | `cetetherm/rmu` | 10s | RMU (wall display, addr 168) input registers as JSON |
 | `cetetherm/status` | 10s | Firmware status: version, uptime, poll counts, notification state |
+| `cetetherm/bus/<addr>/<w\|r3\|r4>/<start>` | On change, ≥1/min | Raw register blocks seen on the bus (master writes, slave FC03/FC04 answers) as JSON arrays |
 | `cetetherm/available` | LWT | `"online"` / `"offline"` |
 
 ## Sensor Data
 
 The `cetetherm/sensors` topic publishes a JSON object with named keys for identified registers and numeric keys for unknown ones. Values are pre-scaled to physical units (°C, bar, %).
+
+Controller software 1.6.9 (asb v21) reads regs 0-38 instead of 0-36; regs 0-36 keep the layout below, and 37-38 are not yet identified (see `cetetherm/bus/226/r4/0`).
 
 ### Register Map
 

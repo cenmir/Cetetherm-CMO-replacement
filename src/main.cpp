@@ -454,17 +454,17 @@ static void processFrame(const uint8_t* frame, size_t len) {
     }
 
     // --- Sniff sensor data from controller responses ---
-    // Response from addr 226, FC04, with expected byte count for 37 regs
+    // Response from addr 226, FC04, regs 0..N (N >= 36)
     if (addr == CONTROLLER_ADDR && fc == 4 && len > 5) {
         uint8_t byteCount = frame[2];
-        uint8_t expectedBytes = SENSOR_REG_COUNT * 2;  // 74
 
-        // Match: last request was to addr 226, FC04, regs 0-36
-        if (byteCount == expectedBytes &&
+        // Match: last request was to addr 226, FC04, regs 0-36 or more.
+        // Controller sw 1.6.9 reads 39 regs (0-38); 0-36 keep their layout.
+        if (byteCount == lastReqCount * 2 &&
             lastReqAddr == CONTROLLER_ADDR &&
             lastReqFC == 4 &&
             lastReqStartReg == 0 &&
-            lastReqCount == SENSOR_REG_COUNT) {
+            lastReqCount >= SENSOR_REG_COUNT) {
 
             for (int i = 0; i < SENSOR_REG_COUNT; i++) {
                 sensorRegs[i] = (int16_t)((frame[3 + i * 2] << 8) | frame[3 + i * 2 + 1]);
